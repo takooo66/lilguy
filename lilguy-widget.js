@@ -13,8 +13,12 @@ const STATES = [
 
 // Geometry is taken 1:1 from index.html's SVG (viewBox 320x140).
 // Eye spans y=28..102 (h=74), center y=70. Iris/pupil are fixed-size and
-// centered; lids are black rects that mask them (same as the HTML).
+// centered; the lids hide everything above y=28+upH and below y=102-loH.
 // rot matches the HTML's rotate(±2 cx 70) on each eye group.
+//
+// The widget background is not guaranteed to be black (iOS clear/tinted
+// widgets show the wallpaper), so nothing is masked with black shapes.
+// Instead every shape is clipped to the visible part of the almond.
 const EYE_TOP = 28, EYE_BOT = 102, EYE_CY = 70
 const EYES = [{ x0:20, x1:130, cx:75, rot:2 }, { x0:190, x1:300, cx:245, rot:-2 }]
 const IRIS_RX = 24, IRIS_RY = 21, PUP_RX = 5
@@ -40,97 +44,115 @@ function makeT(scale, ox, oy, deg = 0, rcx = 0, rcy = 0) {
   }
 }
 
+// --- polygons in SVG space (arrays of [x, y]) ---
+
+function bezier(p0, p1, p2, p3, t) {
+  const u = 1 - t
+  return [
+    u*u*u*p0[0] + 3*u*u*t*p1[0] + 3*u*t*t*p2[0] + t*t*t*p3[0],
+    u*u*u*p0[1] + 3*u*u*t*p1[1] + 3*u*t*t*p2[1] + t*t*t*p3[1],
+  ]
+}
+
 // Almond: M x0 70 C x0+15 28, x1-15 28, x1 70 C x1-15 102, x0+15 102, x0 70 Z
-function addAlmond(p, T, e, grow = 0, reverse = false) {
-  const x0 = e.x0 - grow, x1 = e.x1 + grow
-  const top = EYE_TOP - grow, bot = EYE_BOT + grow
-  p.move(T(x0, EYE_CY))
-  if (!reverse) {
-    p.addCurve(T(x1, EYE_CY), T(x0 + 15, top), T(x1 - 15, top))
-    p.addCurve(T(x0, EYE_CY), T(x1 - 15, bot), T(x0 + 15, bot))
-  } else {
-    p.addCurve(T(x1, EYE_CY), T(x0 + 15, bot), T(x1 - 15, bot))
-    p.addCurve(T(x0, EYE_CY), T(x1 - 15, top), T(x0 + 15, top))
+function almondPoly(e, n = 32) {
+  const a = [e.x0, EYE_CY], b = [e.x1, EYE_CY]
+  const pts = []
+  for (let i = 0; i < n; i++) pts.push(bezier(a, [e.x0 + 15, EYE_TOP], [e.x1 - 15, EYE_TOP], b, i / n))
+  for (let i = 0; i < n; i++) pts.push(bezier(b, [e.x1 - 15, EYE_BOT], [e.x0 + 15, EYE_BOT], a, i / n))
+  return pts
+}
+
+function ellipsePoly(cx, cy, rx, ry, n = 48) {
+  const pts = []
+  for (let i = 0; i < n; i++) {
+    const t = (i / n) * Math.PI * 2
+    pts.push([cx + rx * Math.cos(t), cy + ry * Math.sin(t)])
   }
+  return pts
+}
+
+// keep the part of poly on the side where f(p) >= 0 (f linear along the edge)
+function clipHalf(poly, f) {
+  const out = []
+  for (let i = 0; i < poly.length; i++) {
+    const p = poly[i], q = poly[(i + 1) % poly.length]
+    const fp = f(p), fq = f(q)
+    if (fp >= 0) out.push(p)
+    if ((fp >= 0) !== (fq >= 0)) {
+      const t = fp / (fp - fq)
+      out.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t])
+    }
+  }
+  return out
+}
+
+// Sutherland–Hodgman: clip poly by a convex polygon (counter-clockwise or clockwise)
+function clipConvex(poly, clip) {
+  let area = 0
+  for (let i = 0; i < clip.length; i++) {
+    const a = clip[i], b = clip[(i + 1) % clip.length]
+    area += a[0] * b[1] - b[0] * a[1]
+  }
+  const sign = area >= 0 ? 1 : -1
+  let out = poly
+  for (let i = 0; i < clip.length && out.length; i++) {
+    const a = clip[i], b = clip[(i + 1) % clip.length]
+    out = clipHalf(out, p => sign * ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])))
+  }
+  return out
+}
+
+function polyPath(T, poly) {
+  const p = new Path()
+  poly.forEach((pt, i) => i === 0 ? p.move(T(pt[0], pt[1])) : p.addLine(T(pt[0], pt[1])))
   p.closeSubpath()
   return p
 }
 
-function almondPath(T, e, grow = 0) {
-  return addAlmond(new Path(), T, e, grow)
-}
-
-// ellipse as 4 cubic béziers so it rotates with T
-function fillEllipse(ctx, T, cx, cy, rx, ry, color) {
-  const k = 0.5523, kx = rx * k, ky = ry * k
-  const p = new Path()
-  p.move(T(cx + rx, cy))
-  p.addCurve(T(cx, cy + ry), T(cx + rx, cy + ky), T(cx + kx, cy + ry))
-  p.addCurve(T(cx - rx, cy), T(cx - kx, cy + ry), T(cx - rx, cy + ky))
-  p.addCurve(T(cx, cy - ry), T(cx - rx, cy - ky), T(cx - kx, cy - ry))
-  p.addCurve(T(cx + rx, cy), T(cx + kx, cy - ry), T(cx + rx, cy - ky))
-  p.closeSubpath()
+function fillPoly(ctx, T, poly, color) {
+  if (poly.length < 3) return
   ctx.setFillColor(color)
-  ctx.addPath(p)
+  ctx.addPath(polyPath(T, poly))
   ctx.fillPath()
 }
 
-function fillSvgRect(ctx, T, x, y, w, h, color) {
-  const p = new Path()
-  p.move(T(x, y)); p.addLine(T(x + w, y)); p.addLine(T(x + w, y + h)); p.addLine(T(x, y + h))
-  p.closeSubpath()
-  ctx.setFillColor(color)
-  ctx.addPath(p)
-  ctx.fillPath()
+function scalePoly(poly, cx, cy, sx, sy) {
+  return poly.map(p => [cx + (p[0] - cx) * sx, cy + (p[1] - cy) * sy])
 }
 
 function drawEye(ctx, T, scale, e, state) {
   const upH = Math.min(state.upH, 74)
   const loH = Math.min(state.loH, 74 - upH)
+  const lidTop = EYE_TOP + upH, lidBot = EYE_BOT - loH
 
-  // --- sclera ---
-  ctx.setFillColor(hexToColor(state.fill))
-  ctx.addPath(almondPath(T, e))
-  ctx.fillPath()
+  // visible part of the eye = almond between the lids
+  let open = almondPoly(e)
+  open = clipHalf(open, p => p[1] - lidTop)
+  open = clipHalf(open, p => lidBot - p[1])
+  if (open.length < 3 || lidBot - lidTop < 0.5) return
 
-  // --- iris + pupil (fixed size, centered like the HTML) ---
-  fillEllipse(ctx, T, e.cx, EYE_CY, IRIS_RX, IRIS_RY, hexToColor('#588d5c'))
-  fillEllipse(ctx, T, e.cx, EYE_CY, PUP_RX, state.pupRy, Color.black())
+  const ocx = (e.x0 + e.x1) / 2, ocy = (lidTop + lidBot) / 2
+  const w = e.x1 - e.x0, h = lidBot - lidTop
 
-  // --- lids ---
-  if (upH > 0) fillSvgRect(ctx, T, e.x0 - 2, EYE_TOP - 2, e.x1 - e.x0 + 4, upH + 2, Color.black())
-  if (loH > 0) fillSvgRect(ctx, T, e.x0 - 2, EYE_BOT - loH, e.x1 - e.x0 + 4, loH + 2, Color.black())
-
-  // --- mask outside the almond (DrawContext has no clip) ---
-  const x0 = e.x0, x1 = e.x1
-  const top = new Path()
-  top.move(T(x0 - 2, EYE_TOP - 30)); top.addLine(T(x0 - 2, EYE_CY)); top.addLine(T(x0, EYE_CY))
-  top.addCurve(T(x1, EYE_CY), T(x0 + 15, EYE_TOP), T(x1 - 15, EYE_TOP))
-  top.addLine(T(x1 + 2, EYE_CY)); top.addLine(T(x1 + 2, EYE_TOP - 30)); top.closeSubpath()
-  const bot = new Path()
-  bot.move(T(x0 - 2, EYE_BOT + 30)); bot.addLine(T(x0 - 2, EYE_CY)); bot.addLine(T(x0, EYE_CY))
-  bot.addCurve(T(x1, EYE_CY), T(x0 + 15, EYE_BOT), T(x1 - 15, EYE_BOT))
-  bot.addLine(T(x1 + 2, EYE_CY)); bot.addLine(T(x1 + 2, EYE_BOT + 30)); bot.closeSubpath()
-  ctx.setFillColor(Color.black())
-  ctx.addPath(top); ctx.fillPath()
-  ctx.addPath(bot); ctx.fillPath()
-
-  // --- sclera black stroke ---
-  ctx.setStrokeColor(Color.black())
-  ctx.setLineWidth(3.5 * scale)
-  ctx.addPath(almondPath(T, e))
-  ctx.strokePath()
-
-  // --- glow: rings outside the almond (reverse-wound inner edge = hole) ---
+  // --- glow: soft green halo behind the open part ---
   if (state.glow) {
-    for (let i = 1; i <= 3; i++) {
-      const ring = almondPath(T, e, 1.75 + i * 3)
-      addAlmond(ring, T, e, 1.75, true)
-      ctx.setFillColor(hexToColor('#588d5c', 0.12))
-      ctx.addPath(ring)
-      ctx.fillPath()
+    for (let i = 3; i >= 1; i--) {
+      const g = i * 3
+      fillPoly(ctx, T, scalePoly(open, ocx, ocy, (w + g * 2) / w, (h + g * 2) / h), hexToColor('#588d5c', 0.12))
     }
   }
+
+  // --- sclera, iris, pupil (clipped to the open part) ---
+  fillPoly(ctx, T, open, hexToColor(state.fill))
+  fillPoly(ctx, T, clipConvex(ellipsePoly(e.cx, EYE_CY, IRIS_RX, IRIS_RY), open), hexToColor('#588d5c'))
+  fillPoly(ctx, T, clipConvex(ellipsePoly(e.cx, EYE_CY, PUP_RX, state.pupRy), open), Color.black())
+
+  // --- dark rim around the open part (HTML: black stroke on the sclera) ---
+  ctx.setStrokeColor(Color.black())
+  ctx.setLineWidth(1.75 * scale)
+  ctx.addPath(polyPath(T, open))
+  ctx.strokePath()
 }
 
 async function createWidget() {
