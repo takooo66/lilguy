@@ -1,0 +1,175 @@
+// lil guy Widget — 目だけ版 (Scripting app port of ../lilguy-widget.js)
+// Scripting iOS widget: put this file in a Scripting project as widget.tsx
+// tap → opens takooo66.github.io/lilguy/
+
+import { SVG, VStack, Widget } from 'scripting'
+
+// upH/loH match HTML values (out of 74 SVG units = full eye height)
+const STATES = [
+  { r:[0,4],   label:'still up', upH:18, loH:8,  pupRy:26, fill:'#bccabc', glow:true  },
+  { r:[4,12],  label:'zzz',      upH:70, loH:0,  pupRy:7,  fill:'#181c18', glow:false },
+  { r:[12,16], label:'meh',      upH:46, loH:18, pupRy:16, fill:'#58625a', glow:false },
+  { r:[16,21], label:'warming',  upH:24, loH:10, pupRy:22, fill:'#899590', glow:false },
+  { r:[21,24], label:'peak',     upH:14, loH:6,  pupRy:28, fill:'#c8d4ca', glow:true  },
+]
+type State = typeof STATES[number]
+
+// Geometry is taken 1:1 from index.html's SVG (viewBox 320x140).
+// Eye spans y=28..102 (h=74), center y=70. Iris/pupil are fixed-size and
+// centered; the lids hide everything above y=28+upH and below y=102-loH.
+// rot matches the HTML's rotate(±2 cx 70) on each eye group.
+//
+// Every shape is pre-clipped to the visible part of the almond and emitted
+// as a plain <path>, so the SVG needs no clipPath/filter/transform support
+// and stays transparent outside the eyes (clear/tinted widgets).
+const EYE_TOP = 28, EYE_BOT = 102, EYE_CY = 70
+const EYES = [{ x0:20, x1:130, cx:75, rot:2 }, { x0:190, x1:300, cx:245, rot:-2 }]
+const IRIS_RX = 24, IRIS_RY = 21, PUP_RX = 5
+const VIEW_X = 10, VIEW_W = 300, VIEW_H = 140
+
+type Pt = [number, number]
+type Eye = typeof EYES[number]
+
+function getState(): State {
+  const h = new Date().getHours()
+  return STATES.find(s => h >= s.r[0] && h < s.r[1]) || STATES[0]
+}
+
+function bezier(p0: Pt, p1: Pt, p2: Pt, p3: Pt, t: number): Pt {
+  const u = 1 - t
+  return [
+    u*u*u*p0[0] + 3*u*u*t*p1[0] + 3*u*t*t*p2[0] + t*t*t*p3[0],
+    u*u*u*p0[1] + 3*u*u*t*p1[1] + 3*u*t*t*p2[1] + t*t*t*p3[1],
+  ]
+}
+
+// Almond: M x0 70 C x0+15 28, x1-15 28, x1 70 C x1-15 102, x0+15 102, x0 70 Z
+function almondPoly(e: Eye, n = 32): Pt[] {
+  const a: Pt = [e.x0, EYE_CY], b: Pt = [e.x1, EYE_CY]
+  const pts: Pt[] = []
+  for (let i = 0; i < n; i++) pts.push(bezier(a, [e.x0 + 15, EYE_TOP], [e.x1 - 15, EYE_TOP], b, i / n))
+  for (let i = 0; i < n; i++) pts.push(bezier(b, [e.x1 - 15, EYE_BOT], [e.x0 + 15, EYE_BOT], a, i / n))
+  return pts
+}
+
+function ellipsePoly(cx: number, cy: number, rx: number, ry: number, n = 48): Pt[] {
+  const pts: Pt[] = []
+  for (let i = 0; i < n; i++) {
+    const t = (i / n) * Math.PI * 2
+    pts.push([cx + rx * Math.cos(t), cy + ry * Math.sin(t)])
+  }
+  return pts
+}
+
+// keep the part of poly on the side where f(p) >= 0 (f linear along the edge)
+function clipHalf(poly: Pt[], f: (p: Pt) => number): Pt[] {
+  const out: Pt[] = []
+  for (let i = 0; i < poly.length; i++) {
+    const p = poly[i], q = poly[(i + 1) % poly.length]
+    const fp = f(p), fq = f(q)
+    if (fp >= 0) out.push(p)
+    if ((fp >= 0) !== (fq >= 0)) {
+      const t = fp / (fp - fq)
+      out.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t])
+    }
+  }
+  return out
+}
+
+// Sutherland–Hodgman: clip poly by a convex polygon (either winding)
+function clipConvex(poly: Pt[], clip: Pt[]): Pt[] {
+  let area = 0
+  for (let i = 0; i < clip.length; i++) {
+    const a = clip[i], b = clip[(i + 1) % clip.length]
+    area += a[0] * b[1] - b[0] * a[1]
+  }
+  const sign = area >= 0 ? 1 : -1
+  let out = poly
+  for (let i = 0; i < clip.length && out.length; i++) {
+    const a = clip[i], b = clip[(i + 1) % clip.length]
+    out = clipHalf(out, p => sign * ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])))
+  }
+  return out
+}
+
+function scalePoly(poly: Pt[], cx: number, cy: number, sx: number, sy: number): Pt[] {
+  return poly.map(p => [cx + (p[0] - cx) * sx, cy + (p[1] - cy) * sy] as Pt)
+}
+
+function rotatePoly(poly: Pt[], deg: number, cx: number, cy: number): Pt[] {
+  const a = deg * Math.PI / 180, cos = Math.cos(a), sin = Math.sin(a)
+  return poly.map(([x, y]) => {
+    const dx = x - cx, dy = y - cy
+    return [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos] as Pt
+  })
+}
+
+function pathD(poly: Pt[]): string {
+  return poly.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(2) + ' ' + p[1].toFixed(2)).join('') + 'Z'
+}
+
+function eyeSVG(e: Eye, state: State): string {
+  const upH = Math.min(state.upH, 74)
+  const loH = Math.min(state.loH, 74 - upH)
+  const lidTop = EYE_TOP + upH, lidBot = EYE_BOT - loH
+
+  // visible part of the eye = almond between the lids
+  let open = almondPoly(e)
+  open = clipHalf(open, p => p[1] - lidTop)
+  open = clipHalf(open, p => lidBot - p[1])
+  if (open.length < 3 || lidBot - lidTop < 0.5) return ''
+
+  const ocx = (e.x0 + e.x1) / 2, ocy = (lidTop + lidBot) / 2
+  const w = e.x1 - e.x0, h = lidBot - lidTop
+  const R = (poly: Pt[]) => pathD(rotatePoly(poly, e.rot, e.cx, EYE_CY))
+  let s = ''
+
+  // glow: soft green halo behind the open part
+  if (state.glow) {
+    for (let i = 3; i >= 1; i--) {
+      const g = i * 3
+      s += `<path d="${R(scalePoly(open, ocx, ocy, (w + g * 2) / w, (h + g * 2) / h))}" fill="#588d5c" fill-opacity="0.12"/>`
+    }
+  }
+
+  // sclera, iris, pupil (clipped to the open part)
+  s += `<path d="${R(open)}" fill="${state.fill}"/>`
+  const iris = clipConvex(ellipsePoly(e.cx, EYE_CY, IRIS_RX, IRIS_RY), open)
+  if (iris.length >= 3) s += `<path d="${R(iris)}" fill="#588d5c"/>`
+  const pupil = clipConvex(ellipsePoly(e.cx, EYE_CY, PUP_RX, state.pupRy), open)
+  if (pupil.length >= 3) s += `<path d="${R(pupil)}" fill="#000000"/>`
+
+  // dark rim around the open part (HTML: 3.5 black stroke, inner half visible)
+  s += `<path d="${R(open)}" fill="none" stroke="#000000" stroke-width="1.75" stroke-linejoin="round"/>`
+  return s
+}
+
+export function eyesSVG(state: State): string {
+  // 2x pixel size so the bitmap stays sharp when scaled into the widget
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${VIEW_W * 2}" height="${VIEW_H * 2}" viewBox="${VIEW_X} 0 ${VIEW_W} ${VIEW_H}">`
+    + EYES.map(e => eyeSVG(e, state)).join('')
+    + `</svg>`
+}
+
+function WidgetView() {
+  const width = Widget.displaySize.width
+  return (
+    <VStack
+      frame={{ maxWidth: 'infinity', maxHeight: 'infinity' }}
+      widgetBackground="black"
+      widgetURL="https://takooo66.github.io/lilguy/"
+    >
+      <SVG
+        code={eyesSVG(getState())}
+        resizable
+        antialiased
+        interpolation="high"
+        frame={{ width, height: width * VIEW_H / VIEW_W }}
+      />
+    </VStack>
+  )
+}
+
+Widget.present(<WidgetView />, {
+  reloadPolicy: { policy: 'after', date: new Date(Date.now() + 30 * 60 * 1000) },
+})
