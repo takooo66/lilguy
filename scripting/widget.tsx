@@ -2,7 +2,7 @@
 // Scripting iOS widget: put this file in a Scripting project as widget.tsx
 // tap → opens takooo66.github.io/lilguy/
 
-import { Spacer, SVG, Text, VStack, Widget } from 'scripting'
+import { Path2D, PathShape, Spacer, Text, VStack, Widget, ZStack } from 'scripting'
 
 // upH/loH match HTML values (out of 74 SVG units = full eye height)
 const STATES = [
@@ -19,9 +19,10 @@ type State = typeof STATES[number]
 // centered; the lids hide everything above y=28+upH and below y=102-loH.
 // rot matches the HTML's rotate(±2 cx 70) on each eye group.
 //
-// Every shape is pre-clipped to the visible part of the almond and emitted
-// as a plain <path>, so the SVG needs no clipPath/filter/transform support
-// and stays transparent outside the eyes (clear/tinted widgets).
+// Every shape is pre-clipped to the visible part of the almond and drawn as
+// a native <PathShape> (the earlier SVG → bitmap version never rendered on
+// the Home Screen), so it stays transparent outside the eyes (clear/tinted
+// widgets).
 const EYE_TOP = 28, EYE_BOT = 102, EYE_CY = 70
 const EYES = [{ x0:20, x1:130, cx:75, rot:2 }, { x0:190, x1:300, cx:245, rot:-2 }]
 const IRIS_RX = 24, IRIS_RY = 21, PUP_RX = 5
@@ -104,11 +105,9 @@ function rotatePoly(poly: Pt[], deg: number, cx: number, cy: number): Pt[] {
   })
 }
 
-function pathD(poly: Pt[]): string {
-  return poly.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(2) + ' ' + p[1].toFixed(2)).join('') + 'Z'
-}
+type EyeLayers = { glow: Pt[][], sclera: Pt[], iris: Pt[], pupil: Pt[] }
 
-function eyeSVG(e: Eye, state: State): string {
+function eyeLayers(e: Eye, state: State): EyeLayers | null {
   const upH = Math.min(state.upH, 74)
   const loH = Math.min(state.loH, 74 - upH)
   const lidTop = EYE_TOP + upH, lidBot = EYE_BOT - loH
@@ -117,38 +116,59 @@ function eyeSVG(e: Eye, state: State): string {
   let open = almondPoly(e)
   open = clipHalf(open, p => p[1] - lidTop)
   open = clipHalf(open, p => lidBot - p[1])
-  if (open.length < 3 || lidBot - lidTop < 0.5) return ''
+  if (open.length < 3 || lidBot - lidTop < 0.5) return null
 
   const ocx = (e.x0 + e.x1) / 2, ocy = (lidTop + lidBot) / 2
   const w = e.x1 - e.x0, h = lidBot - lidTop
-  const R = (poly: Pt[]) => pathD(rotatePoly(poly, e.rot, e.cx, EYE_CY))
-  let s = ''
+  const R = (poly: Pt[]) => rotatePoly(poly, e.rot, e.cx, EYE_CY)
 
-  // glow: soft green halo behind the open part
+  // glow: soft green halo behind the open part (largest first)
+  const glow: Pt[][] = []
   if (state.glow) {
     for (let i = 3; i >= 1; i--) {
       const g = i * 3
-      s += `<path d="${R(scalePoly(open, ocx, ocy, (w + g * 2) / w, (h + g * 2) / h))}" fill="#588d5c" fill-opacity="0.12"/>`
+      glow.push(R(scalePoly(open, ocx, ocy, (w + g * 2) / w, (h + g * 2) / h)))
     }
   }
 
   // sclera, iris, pupil (clipped to the open part)
-  s += `<path d="${R(open)}" fill="${state.fill}"/>`
-  const iris = clipConvex(ellipsePoly(e.cx, EYE_CY, IRIS_RX, IRIS_RY), open)
-  if (iris.length >= 3) s += `<path d="${R(iris)}" fill="#588d5c"/>`
-  const pupil = clipConvex(ellipsePoly(e.cx, EYE_CY, PUP_RX, state.pupRy), open)
-  if (pupil.length >= 3) s += `<path d="${R(pupil)}" fill="#000000"/>`
-
-  // dark rim around the open part (HTML: 3.5 black stroke, inner half visible)
-  s += `<path d="${R(open)}" fill="none" stroke="#000000" stroke-width="1.75" stroke-linejoin="round"/>`
-  return s
+  return {
+    glow,
+    sclera: R(open),
+    iris: R(clipConvex(ellipsePoly(e.cx, EYE_CY, IRIS_RX, IRIS_RY), open)),
+    pupil: R(clipConvex(ellipsePoly(e.cx, EYE_CY, PUP_RX, state.pupRy), open)),
+  }
 }
 
-export function eyesSVG(state: State): string {
-  // 2x pixel size so the bitmap stays sharp when scaled into the widget
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${VIEW_W * 2}" height="${VIEW_H * 2}" viewBox="${VIEW_X} 0 ${VIEW_W} ${VIEW_H}">`
-    + EYES.map(e => eyeSVG(e, state)).join('')
-    + `</svg>`
+// SVG units → widget points (k = points per SVG unit); polys < 3 points are skipped
+function toPath(polys: Pt[][], k: number): Path2D {
+  const path = new Path2D()
+  for (const poly of polys) {
+    if (poly.length < 3) continue
+    path.addLines(poly.map(([x, y]) => ({ x: (x - VIEW_X) * k, y: y * k })))
+    path.closeSubpath()
+  }
+  return path
+}
+
+function Eyes({ state, width }: { state: State, width: number }) {
+  const k = width / VIEW_W
+  const frame = { width, height: VIEW_H * k }
+  const eyes = EYES.map(e => eyeLayers(e, state)).filter((l): l is EyeLayers => l !== null)
+  const layer = (pick: (l: EyeLayers) => Pt[]) => toPath(eyes.map(pick), k)
+  const sclera = layer(l => l.sclera)
+  return (
+    <ZStack frame={frame}>
+      {[0, 1, 2].map(i => eyes.some(l => l.glow[i])
+        ? <PathShape path={layer(l => l.glow[i] || [])} fill="rgba(88,141,92,0.12)" frame={frame} />
+        : null)}
+      <PathShape path={sclera} fill={state.fill} frame={frame} />
+      <PathShape path={layer(l => l.iris)} fill="#588d5c" frame={frame} />
+      <PathShape path={layer(l => l.pupil)} fill="#000000" frame={frame} />
+      {/* dark rim around the open part (HTML: 3.5 black stroke, inner half visible) */}
+      <PathShape path={sclera} stroke={{ shapeStyle: '#000000', strokeStyle: { lineWidth: 1.75 * k } }} frame={frame} />
+    </ZStack>
+  )
 }
 
 function WidgetView() {
@@ -164,13 +184,7 @@ function WidgetView() {
       widgetURL="https://takooo66.github.io/lilguy/"
     >
       <Spacer />
-      <SVG
-        code={eyesSVG(state)}
-        resizable
-        antialiased
-        interpolation="high"
-        frame={{ width, height: width * VIEW_H / VIEW_W }}
-      />
+      <Eyes state={state} width={width} />
       <Spacer />
       {/* corner label like the web page; also shows the script ran */}
       <Text font="caption2" monospaced foregroundStyle="#484848">
