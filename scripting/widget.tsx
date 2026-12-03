@@ -2,7 +2,7 @@
 // Scripting iOS widget: put this file in a Scripting project as widget.tsx
 // tap → opens takooo66.github.io/lilguy/
 
-import { Path2D, PathShape, Spacer, Text, VStack, Widget, ZStack } from 'scripting'
+import { Path2D, PathShape, VStack, Widget, ZStack } from 'scripting'
 
 // upH/loH match HTML values (out of 74 SVG units = full eye height)
 const STATES = [
@@ -174,22 +174,13 @@ function Eyes({ state, width }: { state: State, width: number }) {
 function WidgetView() {
   // displaySize can be missing in some render contexts; 158pt ≈ systemSmall
   const width = Widget.displaySize?.width || 158
-  const state = getState()
-  const now = new Date()
-  const time = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0')
   return (
     <VStack
       frame={{ maxWidth: 'infinity', maxHeight: 'infinity' }}
       widgetBackground="black"
       widgetURL="https://takooo66.github.io/lilguy/"
     >
-      <Spacer />
-      <Eyes state={state} width={width} />
-      <Spacer />
-      {/* corner label like the web page; also shows the script ran */}
-      <Text font="caption2" monospaced foregroundStyle="#484848">
-        {state.label + ' · ' + time}
-      </Text>
+      <Eyes state={getState()} width={width} />
     </VStack>
   )
 }
