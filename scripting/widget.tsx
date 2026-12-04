@@ -2,7 +2,7 @@
 // Scripting iOS widget: put this file in a Scripting project as widget.tsx
 // tap → opens takooo66.github.io/lilguy/
 
-import { Path2D, PathShape, VStack, Widget, ZStack } from 'scripting'
+import { AnimatedFrames, Path2D, PathShape, VStack, Widget, ZStack } from 'scripting'
 
 // upH/loH match HTML values (out of 74 SVG units = full eye height)
 const STATES = [
@@ -107,9 +107,15 @@ function rotatePoly(poly: Pt[], deg: number, cx: number, cy: number): Pt[] {
 
 type EyeLayers = { glow: Pt[][], sclera: Pt[], iris: Pt[], pupil: Pt[] }
 
-function eyeLayers(e: Eye, state: State): EyeLayers | null {
-  const upH = Math.min(state.upH, 74)
-  const loH = Math.min(state.loH, 74 - upH)
+// One animation frame: blink 0 = state's lids, 1 = upper lid meets lower lid;
+// gaze = iris/pupil x offset in SVG units (negative = looking left)
+type Pose = { blink: number, gaze: number }
+const REST: Pose = { blink: 0, gaze: 0 }
+
+function eyeLayers(e: Eye, state: State, pose: Pose = REST): EyeLayers | null {
+  const loH = Math.min(state.loH, 74)
+  const baseUpH = Math.min(state.upH, 74 - loH)
+  const upH = baseUpH + (74 - baseUpH - loH) * pose.blink
   const lidTop = EYE_TOP + upH, lidBot = EYE_BOT - loH
 
   // visible part of the eye = almond between the lids
@@ -135,8 +141,8 @@ function eyeLayers(e: Eye, state: State): EyeLayers | null {
   return {
     glow,
     sclera: R(open),
-    iris: R(clipConvex(ellipsePoly(e.cx, EYE_CY, IRIS_RX, IRIS_RY), open)),
-    pupil: R(clipConvex(ellipsePoly(e.cx, EYE_CY, PUP_RX, state.pupRy), open)),
+    iris: R(clipConvex(ellipsePoly(e.cx + pose.gaze, EYE_CY, IRIS_RX, IRIS_RY), open)),
+    pupil: R(clipConvex(ellipsePoly(e.cx + pose.gaze, EYE_CY, PUP_RX, state.pupRy), open)),
   }
 }
 
@@ -151,10 +157,10 @@ function toPath(polys: Pt[][], k: number): Path2D {
   return path
 }
 
-function Eyes({ state, width }: { state: State, width: number }) {
+function Eyes({ state, width, pose = REST }: { state: State, width: number, pose?: Pose }) {
   const k = width / VIEW_W
   const frame = { width, height: VIEW_H * k }
-  const eyes = EYES.map(e => eyeLayers(e, state)).filter((l): l is EyeLayers => l !== null)
+  const eyes = EYES.map(e => eyeLayers(e, state, pose)).filter((l): l is EyeLayers => l !== null)
   const layer = (pick: (l: EyeLayers) => Pt[]) => toPath(eyes.map(pick), k)
   const sclera = layer(l => l.sclera)
   return (
@@ -171,16 +177,42 @@ function Eyes({ state, width }: { state: State, width: number }) {
   )
 }
 
+// Loop of 32 frames over 8s (0.25s each): look around, blink, look left,
+// look right. [blink, gaze direction]; gaze is scaled per state below.
+const LOOP_SECONDS = 8
+const LOOP: [number, number][] = [
+  [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0],
+  [0.6, 0], [1, 0], [0.6, 0],                          // blink
+  [0, 0], [0, 0],
+  [0, -0.5], [0, -1], [0, -1], [0, -1], [0, -1], [0, -0.5],  // look left
+  [0, 0], [0, 0], [0, 0], [0, 0],
+  [0, 0.5], [0, 1], [0, 1], [0, 1], [0, 0.5],          // look right
+  [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0],
+]
+
 function WidgetView() {
   // displaySize can be missing in some render contexts; 158pt ≈ systemSmall
   const width = Widget.displaySize?.width || 158
+  const state = getState()
+  // wide-awake states drift further (HTML: gaze drift only in peak/still up)
+  const gazeRange = state.glow ? 9 : 5
+  const asleep = EYES.every(e => eyeLayers(e, state) === null)
   return (
     <VStack
       frame={{ maxWidth: 'infinity', maxHeight: 'infinity' }}
       widgetBackground="black"
       widgetURL="https://takooo66.github.io/lilguy/"
     >
-      <Eyes state={getState()} width={width} />
+      {asleep
+        ? <Eyes state={state} width={width} />
+        : (
+          // float: slow up/down bob like the web page
+          <VStack swingAnimation={{ y: { duration: 2.8, distance: 3 } }}>
+            <AnimatedFrames duration={LOOP_SECONDS}>
+              {LOOP.map(([blink, dir]) => <Eyes state={state} width={width} pose={{ blink, gaze: dir * gazeRange }} />)}
+            </AnimatedFrames>
+          </VStack>
+        )}
     </VStack>
   )
 }
