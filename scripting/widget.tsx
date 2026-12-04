@@ -36,6 +36,18 @@ function getState(): State {
   return STATES.find(s => h >= s.r[0] && h < s.r[1]) || STATES[0]
 }
 
+// Start of the next state (0/4/12/16/21 o'clock), a few seconds late so
+// getHours() is already in the new range when the widget re-renders
+function nextStateChange(now = new Date()): Date {
+  const next = new Date(now)
+  next.setMinutes(0, 5, 0)
+  const h = now.getHours()
+  const start = STATES.map(s => s.r[0]).find(r => r > h)
+  if (start === undefined) next.setDate(next.getDate() + 1)  // after 21:00 → midnight
+  next.setHours(start ?? 0)
+  return next
+}
+
 function bezier(p0: Pt, p1: Pt, p2: Pt, p3: Pt, t: number): Pt {
   const u = 1 - t
   return [
@@ -218,5 +230,5 @@ function WidgetView() {
 }
 
 Widget.present(<WidgetView />, {
-  reloadPolicy: { policy: 'after', date: new Date(Date.now() + 30 * 60 * 1000) },
+  reloadPolicy: { policy: 'after', date: nextStateChange() },
 })
